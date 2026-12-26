@@ -1,0 +1,20 @@
+.{
+    .name = .zig_static_host,
+    .version = "0.1.0",
+    .fingerprint = 0x966a36eb3d94b71b,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .httpz = .{
+            .url = "git+https://github.com/alogic0/http.zig.git#0e8717f174191e37b420c66123ccab7f39c395a3",
+            .hash = "httpz-0.0.0-PNVzrARNCQB1VchieYLP_zTZjfTGyIQsKA-OXNaK13tM",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        ".zigversion",
+        "src",
+        "README.md",
+        "LICENSE",
+    },
+}
