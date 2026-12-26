@@ -1,15 +1,16 @@
 .{
     .name = .zig_static_host,
-    .version = "0.2.0",
+    .version = "0.3.0",
     .fingerprint = 0x966a36eb3d94b71b,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .httpz = .{
-            .url = "git+https://github.com/alogic0/http.zig.git#0e8717f174191e37b420c66123ccab7f39c395a3",
-            .hash = "httpz-0.0.0-PNVzrARNCQB1VchieYLP_zTZjfTGyIQsKA-OXNaK13tM",
+        .zig_http_server = .{
+            .url = "file:vendor/zig-http-server-4bdd43ac33f2b0ac5bb8d30d1caa04086f979bf2.tar.gz",
+            .hash = "zig_http_server-0.1.0-x8h0oPG8AAAqCqS47Tw0Ma8MZFV_Fy0tFJWjbRXqVIIO",
         },
     },
     .paths = .{
+        "vendor/zig-http-server-4bdd43ac33f2b0ac5bb8d30d1caa04086f979bf2.tar.gz",
         "build.zig",
         "build.zig.zon",
         ".zigversion",

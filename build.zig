@@ -4,7 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const httpz_dep = b.dependency("httpz", .{
+    const server_dep = b.dependency("zig_http_server", .{
         .target = target,
         .optimize = optimize,
     });
@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "http_helpers", .module = http_helpers },
-            .{ .name = "httpz", .module = httpz_dep.module("httpz") },
+            .{ .name = "http_server", .module = server_dep.module("http_server") },
         },
     });
 
