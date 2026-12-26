@@ -25,6 +25,26 @@ pub const OnRequestFn = *const fn (
     res: *httpz.Response,
 ) anyerror!bool;
 
+/// Optional response hook invoked after static file or SPA fallback resolution
+/// populates `res` (with `res.status`, `extra_headers`, `Cache-Control`,
+/// `Content-Type`, and for `GET` responses `res.body`; for `HEAD` responses
+/// `Content-Length` is set and `res.body` is empty), right before `Host.serve`
+/// returns.
+///
+/// Not invoked when `on_request` handles the request, on redirects, or on
+/// error responses (`403`/`404`/`405`).
+///
+/// Replacing `res.body` on a `GET` response automatically causes `httpz` to
+/// emit the updated `Content-Length`. Hooks that transform `res.body` should
+/// guard on `req.method == .GET` (or `res.body.len > 0`) so `HEAD` responses
+/// remain bodyless.
+pub const OnResponseFn = *const fn (
+    ctx: ?*anyopaque,
+    decoded_path: []const u8,
+    req: *httpz.Request,
+    res: *httpz.Response,
+) anyerror!void;
+
 pub const Config = struct {
     /// Resolved filesystem root directory to serve files from.
     /// `listen` and `Host.initResolved` canonicalize this path automatically.
@@ -43,6 +63,11 @@ pub const Config = struct {
     on_request: ?OnRequestFn = null,
     /// Opaque user context pointer passed to `on_request`.
     on_request_ctx: ?*anyopaque = null,
+    /// Optional post-serve hook invoked for static file and SPA fallback
+    /// responses after headers and body are populated.
+    on_response: ?OnResponseFn = null,
+    /// Opaque user context pointer passed to `on_response`.
+    on_response_ctx: ?*anyopaque = null,
     /// Maximum file size in bytes read into memory for `GET` responses.
     max_file_bytes: usize = 256 * 1024 * 1024,
     /// `httpz` server tuning used by `listen`.
@@ -90,7 +115,8 @@ pub const Host = struct {
         return self.serve(req, res);
     }
 
-    /// Serves a static file, redirect, SPA fallback, or `on_request` hook.
+    /// Serves a static file, redirect, SPA fallback, or `on_request` hook,
+    /// invoking `on_response` for resolved static and SPA responses.
     pub fn serve(self: *Host, req: *httpz.Request, res: *httpz.Response) !void {
         if (req.method != .GET and req.method != .HEAD) {
             res.status = 405;
@@ -190,15 +216,18 @@ pub const Host = struct {
             res.content_type = null;
             res.header("Content-Type", http_helpers.mimeType(real));
             res.header("Content-Length", try std.fmt.allocPrint(res.arena, "{d}", .{real_stat.size}));
-            return;
+        } else {
+            res.body = cwd.readFileAlloc(self.io, real, res.arena, .limited(self.config.max_file_bytes)) catch {
+                res.status = 404;
+                return;
+            };
+            res.content_type = null;
+            res.header("Content-Type", http_helpers.mimeType(real));
         }
 
-        res.body = cwd.readFileAlloc(self.io, real, res.arena, .limited(self.config.max_file_bytes)) catch {
-            res.status = 404;
-            return;
-        };
-        res.content_type = null;
-        res.header("Content-Type", http_helpers.mimeType(real));
+        if (self.config.on_response) |callback| {
+            try callback(self.config.on_response_ctx, decoded, req, res);
+        }
     }
 
     fn applyDefaultCacheControl(self: *const Host, res: *httpz.Response) void {
@@ -250,6 +279,11 @@ fn hasHeaderCaseInsensitive(headers: *const httpz.key_value.StringKeyValue, name
     return false;
 }
 
+const test_page_html = "<!doctype html><html><head><title>Page</title></head><body>page</body></html>";
+const test_spa_html = "<!doctype html><html><head><title>SPA</title></head><body>spa</body></html>";
+const test_app_js = "console.log(1);";
+const test_site_css = "body { color: #111; }";
+
 const TestFixture = struct {
     tmp: std.testing.TmpDir,
     root: [:0]u8,
@@ -265,7 +299,10 @@ const TestFixture = struct {
 
         try tmp.dir.writeFile(io, .{ .sub_path = "root/index.html", .data = "<h1>root</h1>" });
         try tmp.dir.writeFile(io, .{ .sub_path = "root/app.html", .data = "<h1>spa</h1>" });
-        try tmp.dir.writeFile(io, .{ .sub_path = "root/assets/app.js", .data = "console.log(1);" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "root/page.html", .data = test_page_html });
+        try tmp.dir.writeFile(io, .{ .sub_path = "root/spa.html", .data = test_spa_html });
+        try tmp.dir.writeFile(io, .{ .sub_path = "root/assets/app.js", .data = test_app_js });
+        try tmp.dir.writeFile(io, .{ .sub_path = "root/assets/site.css", .data = test_site_css });
         try tmp.dir.writeFile(io, .{ .sub_path = "root/docs/index.html", .data = "<h1>docs</h1>" });
         try tmp.dir.writeFile(io, .{ .sub_path = "root/hello world.txt", .data = "space ok" });
         try tmp.dir.writeFile(io, .{ .sub_path = "outside/secret.txt", .data = "top secret" });
@@ -588,4 +625,459 @@ test "static_host on_request hook intercepts dynamic routes without duplicating 
         try ht.expectStatus(200);
         try ht.expectHeader("Cache-Control", null);
     }
+}
+
+fn testReplaceOnce(
+    arena: std.mem.Allocator,
+    haystack: []const u8,
+    needle: []const u8,
+    replacement: []const u8,
+) ![]u8 {
+    const idx = std.mem.indexOf(u8, haystack, needle) orelse return try arena.dupe(u8, haystack);
+    return std.mem.concat(arena, u8, &.{
+        haystack[0..idx],
+        replacement,
+        haystack[idx + needle.len ..],
+    });
+}
+
+const TestResponseHook = struct {
+    calls: std.atomic.Value(usize) = .init(0),
+    snippet: []const u8,
+
+    fn handle(
+        raw_ctx: ?*anyopaque,
+        decoded_path: []const u8,
+        req: *httpz.Request,
+        res: *httpz.Response,
+    ) anyerror!void {
+        const ctx: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+        _ = ctx.calls.fetchAdd(1, .monotonic);
+        res.header("X-Hook-Ran", "1");
+        res.header("X-Hook-Path", decoded_path);
+        if (req.method != .GET or res.status != 200 or res.body.len == 0) return;
+        const content_type = res.headers.get("Content-Type") orelse return;
+        if (!std.mem.startsWith(u8, content_type, "text/html")) return;
+        res.body = try testReplaceOnce(res.arena, res.body, "</head>", ctx.snippet);
+    }
+};
+
+fn testDynamicPingHook(
+    _: ?*anyopaque,
+    decoded_path: []const u8,
+    _: *httpz.Request,
+    res: *httpz.Response,
+) anyerror!bool {
+    if (!std.mem.eql(u8, decoded_path, "/api/ping")) return false;
+    res.header("Content-Type", "text/html; charset=utf-8");
+    res.body = "<head></head>pong";
+    return true;
+}
+
+test "static_host on_response transforms HTML static and SPA responses and skips non-static paths" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fx = try TestFixture.create(a, io);
+    defer fx.deinit(a);
+
+    const snippet = "<script defer src=\"/__reload.js\"></script></head>";
+    var hook: TestResponseHook = .{ .snippet = snippet };
+    const on_response_fn: OnResponseFn = TestResponseHook.handle;
+
+    var host: Host = .init(io, .{
+        .root = fx.root,
+        .spa_fallback = "spa.html",
+        .redirects = &.{
+            .{ .from = "/old", .to = "/page.html" },
+        },
+        .on_request = testDynamicPingHook,
+        .on_response = on_response_fn,
+        .on_response_ctx = @ptrCast(&hook),
+    });
+
+    // GET 200 static text/html file is transformed
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/page.html");
+        try host.notFound(ht.req, ht.res);
+        try ht.expectStatus(200);
+        try ht.expectHeader("Content-Type", "text/html; charset=utf-8");
+        try ht.expectHeader("X-Hook-Ran", "1");
+        try ht.expectHeader("X-Hook-Path", "/page.html");
+        try ht.expectBody(
+            "<!doctype html><html><head><title>Page</title><script defer src=\"/__reload.js\"></script></head><body>page</body></html>",
+        );
+        try std.testing.expectEqual(@as(usize, 1), hook.calls.load(.monotonic));
+    }
+
+    // GET 200 SPA fallback HTML (extensionless route) is transformed
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/dashboard/settings");
+        try host.notFound(ht.req, ht.res);
+        try ht.expectStatus(200);
+        try ht.expectHeader("Content-Type", "text/html; charset=utf-8");
+        try ht.expectHeader("X-Hook-Ran", "1");
+        try ht.expectHeader("X-Hook-Path", "/dashboard/settings");
+        try ht.expectBody(
+            "<!doctype html><html><head><title>SPA</title><script defer src=\"/__reload.js\"></script></head><body>spa</body></html>",
+        );
+        try std.testing.expectEqual(@as(usize, 2), hook.calls.load(.monotonic));
+    }
+
+    // GET 200 SPA fallback HTML (directory without index.html) is transformed
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/empty-dir");
+        try host.notFound(ht.req, ht.res);
+        try ht.expectStatus(200);
+        try ht.expectHeader("Content-Type", "text/html; charset=utf-8");
+        try ht.expectBody(
+            "<!doctype html><html><head><title>SPA</title><script defer src=\"/__reload.js\"></script></head><body>spa</body></html>",
+        );
+        try std.testing.expectEqual(@as(usize, 3), hook.calls.load(.monotonic));
+    }
+
+    // Non-HTML assets (.js and .css) are not corrupted
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/assets/app.js");
+        try host.notFound(ht.req, ht.res);
+        try ht.expectStatus(200);
+        try ht.expectHeader("Content-Type", "text/javascript");
+        try ht.expectHeader("X-Hook-Ran", "1");
+        try ht.expectBody("console.log(1);");
+        try std.testing.expectEqual(@as(usize, 4), hook.calls.load(.monotonic));
+    }
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/assets/site.css");
+        try host.notFound(ht.req, ht.res);
+        try ht.expectStatus(200);
+        try ht.expectHeader("Content-Type", "text/css");
+        try ht.expectHeader("X-Hook-Ran", "1");
+        try ht.expectBody("body { color: #111; }");
+        try std.testing.expectEqual(@as(usize, 5), hook.calls.load(.monotonic));
+    }
+
+    // HEAD sees the hook for headers without mutating body or Content-Length
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.req.method = .HEAD;
+        ht.url("/page.html");
+        try host.notFound(ht.req, ht.res);
+        try ht.expectStatus(200);
+        try ht.expectHeader("Content-Type", "text/html; charset=utf-8");
+        try ht.expectHeader("Content-Length", std.fmt.comptimePrint("{d}", .{test_page_html.len}));
+        try ht.expectHeader("X-Hook-Ran", "1");
+        try ht.expectBody("");
+        try std.testing.expectEqual(@as(usize, 6), hook.calls.load(.monotonic));
+    }
+
+    // Percent-decoded path is forwarded to on_response
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/hello%20world.txt");
+        try host.notFound(ht.req, ht.res);
+        try ht.expectStatus(200);
+        try ht.expectHeader("X-Hook-Path", "/hello world.txt");
+        try ht.expectBody("space ok");
+        try std.testing.expectEqual(@as(usize, 7), hook.calls.load(.monotonic));
+    }
+
+    // on_request handled route does NOT invoke on_response
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/api/ping");
+        try host.notFound(ht.req, ht.res);
+        try ht.expectStatus(200);
+        try ht.expectHeader("X-Hook-Ran", null);
+        try ht.expectBody("<head></head>pong");
+        try std.testing.expectEqual(@as(usize, 7), hook.calls.load(.monotonic));
+    }
+
+    // Redirects, 403, 404, and 405 do NOT invoke on_response
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/old");
+        try host.notFound(ht.req, ht.res);
+        try ht.expectStatus(301);
+        try ht.expectHeader("Location", "/page.html");
+        try ht.expectHeader("X-Hook-Ran", null);
+    }
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/escape.txt");
+        try host.notFound(ht.req, ht.res);
+        try ht.expectStatus(403);
+        try ht.expectHeader("X-Hook-Ran", null);
+    }
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/assets/missing.js");
+        try host.notFound(ht.req, ht.res);
+        try ht.expectStatus(404);
+        try ht.expectHeader("X-Hook-Ran", null);
+    }
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.req.method = .POST;
+        ht.url("/page.html");
+        try host.notFound(ht.req, ht.res);
+        try ht.expectStatus(405);
+        try ht.expectHeader("X-Hook-Ran", null);
+    }
+    try std.testing.expectEqual(@as(usize, 7), hook.calls.load(.monotonic));
+
+    // Errors returned by on_response propagate out of Host.serve
+    const FailingHook = struct {
+        fn handle(_: ?*anyopaque, _: []const u8, _: *httpz.Request, _: *httpz.Response) anyerror!void {
+            return error.ResponseTransformFailed;
+        }
+    };
+    var failing_host: Host = .init(io, .{
+        .root = fx.root,
+        .on_response = FailingHook.handle,
+    });
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/page.html");
+        try std.testing.expectError(error.ResponseTransformFailed, failing_host.notFound(ht.req, ht.res));
+    }
+}
+
+const RawHttpResponse = struct {
+    raw: []u8,
+    status: u16,
+    headers: []const u8,
+    body: []const u8,
+
+    fn deinit(self: *RawHttpResponse, allocator: std.mem.Allocator) void {
+        allocator.free(self.raw);
+    }
+
+    fn header(self: RawHttpResponse, name: []const u8) ?[]const u8 {
+        var lines = std.mem.splitSequence(u8, self.headers, "\r\n");
+        _ = lines.next();
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (std.ascii.eqlIgnoreCase(line[0..colon], name)) {
+                return std.mem.trim(u8, line[colon + 1 ..], " \t");
+            }
+        }
+        return null;
+    }
+
+    fn headerCount(self: RawHttpResponse, name: []const u8) usize {
+        var count: usize = 0;
+        var lines = std.mem.splitSequence(u8, self.headers, "\r\n");
+        _ = lines.next();
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (std.ascii.eqlIgnoreCase(line[0..colon], name)) count += 1;
+        }
+        return count;
+    }
+};
+
+fn sendLoopbackRequest(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    port: u16,
+    method: []const u8,
+    target: []const u8,
+) !RawHttpResponse {
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+
+    var write_buf: [512]u8 = undefined;
+    var w = stream.writer(io, &write_buf);
+    try w.interface.print("{s} {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", .{ method, target });
+    try w.interface.flush();
+
+    var read_buf: [4096]u8 = undefined;
+    var r = stream.reader(io, &read_buf);
+    const raw = try r.interface.allocRemaining(allocator, .limited(1024 * 1024));
+    errdefer allocator.free(raw);
+
+    const sep = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    const header_block = raw[0..sep];
+    const body = raw[sep + 4 ..];
+
+    const first_crlf = std.mem.indexOf(u8, header_block, "\r\n") orelse header_block.len;
+    const status_line = header_block[0..first_crlf];
+    const sp1 = std.mem.indexOfScalar(u8, status_line, ' ') orelse return error.InvalidHttpResponse;
+    const after_sp1 = status_line[sp1 + 1 ..];
+    const sp2 = std.mem.indexOfScalar(u8, after_sp1, ' ') orelse after_sp1.len;
+    const status = try std.fmt.parseInt(u16, after_sp1[0..sp2], 10);
+
+    return .{
+        .raw = raw,
+        .status = status,
+        .headers = header_block,
+        .body = body,
+    };
+}
+
+test "static_host live HTTP server serves transformed HTML with updated Content-Length" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fx = try TestFixture.create(a, io);
+    defer fx.deinit(a);
+
+    const probe_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var probe = try probe_addr.listen(io, .{ .reuse_address = true });
+    const port = probe.socket.address.getPort();
+    probe.deinit(io);
+
+    const snippet = "<script defer src=\"/__reload.js\"></script></head>";
+    var hook: TestResponseHook = .{ .snippet = snippet };
+
+    var host = try Host.initResolved(a, io, .{
+        .root = fx.root,
+        .spa_fallback = "spa.html",
+        .redirects = &.{
+            .{ .from = "/old", .to = "/page.html" },
+        },
+        .on_request = testDynamicPingHook,
+        .on_response = TestResponseHook.handle,
+        .on_response_ctx = @ptrCast(&hook),
+        .thread_pool_count = 2,
+        .request_timeout = 5,
+        .keepalive_timeout = 5,
+    });
+    defer host.deinit(a);
+
+    var server = try httpz.Server(*Host).init(io, a, .{
+        .address = .{ .ip = try std.Io.net.IpAddress.parse("127.0.0.1", port) },
+        .workers = .{ .count = 1 },
+        .thread_pool = .{ .count = host.config.thread_pool_count },
+        .timeout = .{
+            .request = host.config.request_timeout,
+            .keepalive = host.config.keepalive_timeout,
+        },
+    }, &host);
+    defer server.deinit();
+    _ = try server.router(.{});
+    const thread = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thread.join();
+    }
+
+    // 1. Static HTML GET receives transformed body + updated wire Content-Length
+    {
+        const expected =
+            "<!doctype html><html><head><title>Page</title><script defer src=\"/__reload.js\"></script></head><body>page</body></html>";
+        var res = try sendLoopbackRequest(a, io, port, "GET", "/page.html");
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(u16, 200), res.status);
+        try std.testing.expectEqualStrings("text/html; charset=utf-8", res.header("Content-Type").?);
+        try std.testing.expectEqualStrings("1", res.header("X-Hook-Ran").?);
+        try std.testing.expectEqual(@as(usize, 1), res.headerCount("Content-Length"));
+        var len_buf: [32]u8 = undefined;
+        const expected_len = try std.fmt.bufPrint(&len_buf, "{d}", .{expected.len});
+        try std.testing.expectEqualStrings(expected_len, res.header("Content-Length").?);
+        try std.testing.expectEqualStrings(expected, res.body);
+    }
+
+    // 2. SPA fallback HTML GET receives transformed body + updated wire Content-Length
+    {
+        const expected =
+            "<!doctype html><html><head><title>SPA</title><script defer src=\"/__reload.js\"></script></head><body>spa</body></html>";
+        var res = try sendLoopbackRequest(a, io, port, "GET", "/app/dashboard");
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(u16, 200), res.status);
+        try std.testing.expectEqualStrings("text/html; charset=utf-8", res.header("Content-Type").?);
+        try std.testing.expectEqualStrings("/app/dashboard", res.header("X-Hook-Path").?);
+        try std.testing.expectEqual(@as(usize, 1), res.headerCount("Content-Length"));
+        var len_buf: [32]u8 = undefined;
+        const expected_len = try std.fmt.bufPrint(&len_buf, "{d}", .{expected.len});
+        try std.testing.expectEqualStrings(expected_len, res.header("Content-Length").?);
+        try std.testing.expectEqualStrings(expected, res.body);
+    }
+
+    // 3. Non-HTML static assets (.js and .css) are served unmodified
+    {
+        var res = try sendLoopbackRequest(a, io, port, "GET", "/assets/app.js");
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(u16, 200), res.status);
+        try std.testing.expectEqualStrings("text/javascript", res.header("Content-Type").?);
+        try std.testing.expectEqualStrings(std.fmt.comptimePrint("{d}", .{test_app_js.len}), res.header("Content-Length").?);
+        try std.testing.expectEqualStrings(test_app_js, res.body);
+    }
+    {
+        var res = try sendLoopbackRequest(a, io, port, "GET", "/assets/site.css");
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(u16, 200), res.status);
+        try std.testing.expectEqualStrings("text/css", res.header("Content-Type").?);
+        try std.testing.expectEqualStrings(std.fmt.comptimePrint("{d}", .{test_site_css.len}), res.header("Content-Length").?);
+        try std.testing.expectEqualStrings(test_site_css, res.body);
+    }
+
+    // 4. HEAD returns original Content-Length, hook header, and zero body bytes on the wire
+    {
+        var res = try sendLoopbackRequest(a, io, port, "HEAD", "/page.html");
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(u16, 200), res.status);
+        try std.testing.expectEqualStrings("text/html; charset=utf-8", res.header("Content-Type").?);
+        try std.testing.expectEqualStrings(std.fmt.comptimePrint("{d}", .{test_page_html.len}), res.header("Content-Length").?);
+        try std.testing.expectEqual(@as(usize, 1), res.headerCount("Content-Length"));
+        try std.testing.expectEqualStrings("1", res.header("X-Hook-Ran").?);
+        try std.testing.expectEqualStrings("", res.body);
+    }
+
+    const calls_after_static = hook.calls.load(.monotonic);
+    try std.testing.expectEqual(@as(usize, 5), calls_after_static);
+
+    // 5. on_request, redirect, 403, 404, and 405 bypass on_response over live HTTP
+    {
+        var res = try sendLoopbackRequest(a, io, port, "GET", "/api/ping");
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(u16, 200), res.status);
+        try std.testing.expect(res.header("X-Hook-Ran") == null);
+        try std.testing.expectEqualStrings("<head></head>pong", res.body);
+    }
+    {
+        var res = try sendLoopbackRequest(a, io, port, "GET", "/old");
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(u16, 301), res.status);
+        try std.testing.expectEqualStrings("/page.html", res.header("Location").?);
+        try std.testing.expect(res.header("X-Hook-Ran") == null);
+    }
+    {
+        var res = try sendLoopbackRequest(a, io, port, "GET", "/escape.txt");
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(u16, 403), res.status);
+        try std.testing.expect(res.header("X-Hook-Ran") == null);
+    }
+    {
+        var res = try sendLoopbackRequest(a, io, port, "GET", "/assets/missing.js");
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(u16, 404), res.status);
+        try std.testing.expect(res.header("X-Hook-Ran") == null);
+    }
+    {
+        var res = try sendLoopbackRequest(a, io, port, "POST", "/page.html");
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(u16, 405), res.status);
+        try std.testing.expect(res.header("X-Hook-Ran") == null);
+    }
+    try std.testing.expectEqual(calls_after_static, hook.calls.load(.monotonic));
 }

@@ -24,8 +24,10 @@ Pure `std` private seekable scratch files:
 
 Reusable static file & SPA host for `httpz`:
 
-- `Config`: Configure `root`, `spa_fallback` (`null` for strict mode), `redirects`, `extra_headers`, `default_cache_control`, `on_request` / `on_request_ctx` custom route callback, `max_file_bytes`, and server timeouts/thread pool.
-- `Host`: `httpz` handler (`init`, `initResolved`, `deinit`, `serve`, `notFound`) with `GET`/`HEAD` method enforcement (`405`), directory `index.html` resolution, pre- and post-`realPathFileAlloc` path-traversal/symlink checks (`403`), redirects, SPA fallback, and custom route interception.
+- `Config`: Configure `root`, `spa_fallback` (`null` for strict mode), `redirects`, `extra_headers`, `default_cache_control`, `on_request` / `on_request_ctx` custom route callback, `on_response` / `on_response_ctx` post-serve response hook, `max_file_bytes`, and server timeouts/thread pool.
+- `OnRequestFn`: `*const fn (ctx: ?*anyopaque, decoded_path: []const u8, req: *httpz.Request, res: *httpz.Response) anyerror!bool` — invoked after method validation and `extra_headers`, before redirects and static file lookup; return `true` if handled.
+- `OnResponseFn`: `*const fn (ctx: ?*anyopaque, decoded_path: []const u8, req: *httpz.Request, res: *httpz.Response) anyerror!void` — invoked after static file or SPA fallback resolution populates `res` (`res.status`, `extra_headers`, `Cache-Control`, `Content-Type`, and `res.body` on `GET` or `Content-Length` with empty `res.body` on `HEAD`), right before `Host.serve` returns. Not invoked when `on_request` handles the request, on redirects, or on `403`/`404`/`405` responses. Replacing `res.body` on `GET` updates `Content-Length` automatically; body-mutating hooks should guard on `req.method == .GET` (or `res.body.len > 0`).
+- `Host`: `httpz` handler (`init`, `initResolved`, `deinit`, `serve`, `notFound`) with `GET`/`HEAD` method enforcement (`405`), directory `index.html` resolution, pre- and post-`realPathFileAlloc` path-traversal/symlink checks (`403`), redirects, SPA fallback, custom route interception, and post-serve response transformation.
 - `listen(allocator, io, bind, port, config) !void`: Resolves `config.root` and runs an `httpz.Server(*Host)`.
 
 ## Usage

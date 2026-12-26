@@ -1,6 +1,6 @@
 .{
     .name = .zig_static_host,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .fingerprint = 0x966a36eb3d94b71b,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
