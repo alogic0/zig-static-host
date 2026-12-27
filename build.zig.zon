@@ -5,12 +5,11 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zig_http_server = .{
-            .url = "file:vendor/zig-http-server-4bdd43ac33f2b0ac5bb8d30d1caa04086f979bf2.tar.gz",
-            .hash = "zig_http_server-0.1.0-x8h0oPG8AAAqCqS47Tw0Ma8MZFV_Fy0tFJWjbRXqVIIO",
+            .url = "git+https://github.com/alogic0/zig-http-server.git#7fe82a1bd97c8442787677a522579c86d0bf2091",
+            .hash = "zig_http_server-0.5.0-x8h0oGrhBgCXtERPAlIq7KltOUhBqp5RsnuTFF3PmnHe",
         },
     },
     .paths = .{
-        "vendor/zig-http-server-4bdd43ac33f2b0ac5bb8d30d1caa04086f979bf2.tar.gz",
         "build.zig",
         "build.zig.zon",
         ".zigversion",
